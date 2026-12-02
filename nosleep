@@ -1,0 +1,100 @@
+#!/bin/bash
+# macOS and Linux (systemd): keep running with the lid closed until Ctrl+C.
+# Note: keep your laptop ventilated.
+# Emergency reset (macOS): sudo pmset -a disablesleep 0
+
+set -eu
+
+lockdir=/tmp/nosleep.lock
+sleeper=
+restore=0
+
+die() {
+    printf '%s\n' "$@" >&2
+    exit 1
+}
+
+case "$0" in
+    /*) self=$0 ;;
+    *) self=$PWD/$0 ;;
+esac
+
+cd / 2>/dev/null
+
+case "$(uname -s)" in
+    Darwin) ;;
+    Linux)
+        command -v systemd-inhibit >/dev/null || die "Needs systemd-inhibit (systemd)."
+        echo "Sleep inhibited. Leave this Terminal open; press Ctrl+C here to restore."
+        exec systemd-inhibit --what=handle-lid-switch:sleep:idle --who=nosleep \
+            --why="Keep running with the lid closed" sleep infinity
+        ;;
+    *) die "This script is for macOS and Linux." ;;
+esac
+
+[ "$EUID" -eq 0 ] || exec /usr/bin/sudo /bin/bash "$self" "$@"
+
+cleanup() {
+    result=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+
+    if [ -n "$sleeper" ]; then
+        kill "$sleeper" 2>/dev/null || :
+        wait "$sleeper" 2>/dev/null || :
+    fi
+
+    if [ "$restore" -eq 1 ]; then
+        if /usr/bin/pmset -a disablesleep 0; then
+            printf '\nSleep re-enabled (SleepDisabled 0).\n'
+        else
+            printf '\nRestore failed. Run: sudo pmset -a disablesleep 0\n' >&2
+            result=1
+        fi
+    fi
+
+    if ! /bin/rmdir "$lockdir"; then
+        printf 'Could not remove lock: %s\n' "$lockdir" >&2
+        result=1
+    fi
+    exit "$result"
+}
+
+/bin/mkdir -m 700 "$lockdir" 2>/dev/null \
+    || die "Cannot create lock: $lockdir. Another copy may be running."
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+settings=$(/usr/bin/pmset -g) || die "Cannot read power settings; no settings changed."
+
+case "$settings" in
+    *"Currently in use:"*) ;;
+    *) die "Unexpected pmset output; no settings changed." "$settings" ;;
+esac
+
+previous=$(printf '%s\n' "$settings" | /usr/bin/awk '
+    $1 == "SleepDisabled" { found = 1; print $2; exit }
+    END { if (!found) print 0 }
+')
+
+case "$previous" in
+    0|1) ;;
+    *) die "Invalid SleepDisabled value: $previous; no settings changed." ;;
+esac
+
+restore=1
+/usr/bin/pmset -a disablesleep 1
+
+echo "Sleep disabled. Leave this Terminal open; press Ctrl+C here to restore."
+[ "$previous" = 0 ] \
+    || echo "SleepDisabled was already 1 (likely left over from an interrupted run); Ctrl+C will reset it to 0."
+
+while :; do
+    /bin/sleep 3600 &
+    sleeper=$!
+    wait "$sleeper"
+    sleeper=
+done
